@@ -1,6 +1,7 @@
 # Arcus — AI-Powered Portfolio Analytics Platform
 
 [![CI](https://github.com/shreyas1504/Arcus/actions/workflows/ci.yml/badge.svg)](https://github.com/shreyas1504/Arcus/actions/workflows/ci.yml)
+[![Pipelines](https://github.com/shreyas1504/Arcus/actions/workflows/pipelines.yml/badge.svg)](https://github.com/shreyas1504/Arcus/actions/workflows/pipelines.yml)
 
 **Conversational AI meets institutional-grade risk analytics.** Ask your portfolio anything. Get Sharpe ratios, VaR, Monte Carlo simulations, and stress tests — explained in plain English.
 
@@ -247,7 +248,7 @@ Arcus/
 ├── pipelines/                  # Offline rebuild: Postgres + dbt + Airflow (see pipelines/README.md)
 │   ├── loaders/                # Download, SHA256 verify, Postgres staging load
 │   ├── dbt/                    # Staging, intermediate and mart models + data tests
-│   ├── airflow/                # Dockerfile and DAGs (scenario_rebuild, research phase 2)
+│   ├── airflow/                # Dockerfile and the scenario_rebuild DAG (SEC DAG: placeholder, not built)
 │   ├── run.py                  # The pipeline steps, shared by Airflow, Actions and the CLI
 │   ├── parity.py               # SQL marts must equal the Python library build
 │   ├── publish.py              # Publish decision + pin rewrite
@@ -628,7 +629,11 @@ flowchart TB
 | Release | E13 stop on failure · E14 `PUBLISH=false` · E15 pin vs archive · E16 app CI unaffected · E17 serving vs rebuild documented | runner + Airflow `all_success`, publish decision, `test_scenario_assets.py`, contract tests |
 
 Every ID has a test named `test_eNN_*` in `pipelines/tests/`, and a meta-test fails if
-one goes missing. Research (SEC filings) is the planned phase 2, in the same layout.
+one goes missing.
+
+**Scope:** Airflow orchestrates the Scenario Lab rebuild only. The Research SEC corpus is
+still built by hand with `python -m research.ingest`; its Airflow DAG is an empty placeholder
+for a planned phase 2, not a working pipeline.
 
 ### Run it
 
@@ -640,6 +645,10 @@ docker compose -f pipelines/docker-compose.yml up -d postgres
 .venv-pipeline/bin/python -m pipelines.run all --source live           # real data
 docker compose -f pipelines/docker-compose.yml up --build -d           # Airflow on http://localhost:8080
 ```
+
+> **Local demo credentials only.** `pipelines-demo` (Postgres) and `admin` / `admin` (Airflow) exist only in the local Docker Compose stack and the throwaway CI service containers. No deployed service uses them, and Postgres binds to `127.0.0.1` only.
+
+A real run on live data, recorded by `python -m pipelines.report`: [`pipelines/runs/2026-11-26-live.md`](pipelines/runs/2026-11-26-live.md) (all 11 steps passed; 1,036,867 values matched between the dbt marts and the Python build).
 
 ## Disclaimer
 

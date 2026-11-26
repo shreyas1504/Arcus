@@ -161,3 +161,21 @@ def test_guard_refuses_writing_into_served_directories():
         with pytest.raises(config.PipelineError, match="refusing to write"):
             config.guard_output(config.ROOT / path)
     assert data.MANIFEST_NAME == "manifest.json"
+
+
+# --------------------------------------------------------------------------- run report
+
+
+def test_run_report_is_built_from_the_runs_own_records():
+    from pipelines import report
+
+    status = {"source": "live", "started_at": "2026-11-26T00:00:00+00:00",
+              "steps": {name: {"ok": True, "seconds": 1.0, "detail": {}} for name in run.STEPS}}
+    status["steps"]["parity"]["detail"] = {"values_compared": 1036867, "mismatches": []}
+    text = report.render(status, {"series": {"SPY": {"rows": 7040, "first": "1998-12-01", "last": "2026-11-25"}}}, None)
+    assert "all 11 steps passed" in text and "1,036,867 values compared, 0 mismatches" in text
+    assert "| SPY | 7040 | 1998-12-01 | 2026-11-25 |" in text
+    status["steps"]["dbt_build"] = {"ok": False, "error": "StepFailed: dbt build exited 1"}
+    del status["steps"]["pack"]
+    failed = report.render(status, None, None)
+    assert "**Result: FAILED.**" in failed and "| pack | not run |" in failed

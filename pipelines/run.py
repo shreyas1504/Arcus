@@ -168,7 +168,14 @@ def step_load() -> dict:
 
 def step_dbt_build() -> dict:
     _dbt("build", "--fail-fast")
-    return {"command": "dbt build"}
+    # Keep the build's results: `dbt source freshness` overwrites run_results.json next.
+    target = config.DATA_DIR / "dbt" / "target"
+    results = json.loads((target / "run_results.json").read_text())
+    shutil.copyfile(target / "run_results.json", target / "dbt_build_results.json")
+    counts: dict[str, int] = {}
+    for r in results["results"]:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    return {"command": "dbt build", "nodes": len(results["results"]), "status_counts": counts}
 
 
 def step_dbt_freshness() -> dict:
@@ -267,7 +274,8 @@ def step_calibration_gate() -> dict:
     shutil.copyfile(config.CALIBRATION, target)
     engine.load_calibration(target)  # the engine's own validation
     library = build_library.load_library(config.ASSETS_DIR)  # the engine's own loader
-    return {"holdout_ids_sha256": built, "q_hat": calibration["q_hat"], "events_loaded": len(library.events)}
+    return {"holdout_ids_sha256": built, "calibration_stage": calibration.get("stage"),
+            "calibration_version": calibration.get("version"), "events_loaded": len(library.events)}
 
 
 def next_version() -> int:

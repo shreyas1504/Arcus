@@ -1,5 +1,7 @@
 # Arcus data pipelines
 
+[![Pipelines](https://github.com/shreyas1504/Arcus/actions/workflows/pipelines.yml/badge.svg)](https://github.com/shreyas1504/Arcus/actions/workflows/pipelines.yml)
+
 A data pipeline that rebuilds the **Scenario Lab** event library from fresh market data.
 Every step is gated by tests. The live app only picks up a new build after a person
 reviews and merges a pull request.
@@ -41,7 +43,7 @@ pipelines/
   docker-compose.yml              Postgres 16 + Airflow 2.10 (LocalExecutor)
   airflow/Dockerfile              Airflow image; dbt in its own virtualenv
   airflow/dags/scenario_rebuild_dag.py   one task per pipeline step
-  airflow/dags/research_sec_dag.py       phase 2 placeholder
+  airflow/dags/research_sec_dag.py       placeholder only (empty tasks); SEC is not on Airflow yet
   run.py                          the steps (Airflow, Actions and a laptop all run these)
   loaders/download.py             scenario.data download -> per-series report (E2, E5)
   loaders/verify.py               SHA256 + coverage check vs manifest.json (E1, E3)
@@ -125,7 +127,15 @@ one goes missing.
 | E19 | Research: foreign 20-F filer | phase 2, not built yet | — |
 | E20 | Research: incomplete pack | phase 2, not built yet | — |
 
+## Proof on real data
+
+[`runs/2026-11-26-live.md`](runs/2026-11-26-live.md) is the record of a live run, written by
+`python -m pipelines.report` from the run's own files: 17 series downloaded, 74 dbt nodes green,
+1,036,867 values matched between the SQL marts and the Python library build, 0 mismatches.
+
 ## Running it
+
+> **Local demo credentials only.** `pipelines-demo` (Postgres) and `admin` / `admin` (Airflow) exist only in the local Docker Compose stack and the throwaway CI service containers. No deployed service uses them, and Postgres binds to `127.0.0.1` only.
 
 ```bash
 # one-time setup
@@ -214,7 +224,9 @@ Likely questions:
 
 ## Phase 2: Research SEC (not built yet)
 
-`airflow/dags/research_sec_dag.py` is a placeholder with the planned tasks. It will
+Airflow does **not** run the SEC pipeline today. The Research corpus is still built by hand
+with `python -m research.ingest`. `airflow/dags/research_sec_dag.py` is a placeholder made of empty tasks,
+with no schedule, that only names the planned steps. It will
 follow the same steps: `research/ingest.py` → `raw_filings` → dbt tests → chunk and
 embed → `python -m research.fetch_assets --pack` → the same gated publish. E18–E20
 will get tests first.
