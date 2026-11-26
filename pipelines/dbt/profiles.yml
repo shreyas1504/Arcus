@@ -1,0 +1,13 @@
+# Used with --profiles-dir pipelines/dbt. Same variables as pipelines/config.py and docker-compose.yml.
+arcus_pipelines:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('PIPELINES_PG_HOST', 'localhost') }}"
+      port: "{{ env_var('PIPELINES_PG_PORT', '5435') | int }}"
+      user: "{{ env_var('PIPELINES_PG_USER', 'arcus') }}"
+      password: "{{ env_var('PIPELINES_PG_PASSWORD', 'pipelines-demo') }}"
+      dbname: "{{ env_var('PIPELINES_PG_DB', 'arcus') }}"
+      schema: analytics
+      threads: 4

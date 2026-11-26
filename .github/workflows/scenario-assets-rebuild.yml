@@ -1,0 +1,181 @@
+name: Scenario assets rebuild
+
+# Weekly (and on demand) rebuild of the Scenario Lab library from fresh data, behind
+# every pipeline gate. Never runs on push.
+#
+# PUBLISH decides what a green rebuild may do:
+#   false (default)  upload the candidate archive and reports as an Actions artifact. Done.
+#   true             also create release scenario-assets-vN and open a pull request that
+#                    changes the pin in scenario/fetch_assets.py. Render keeps serving the
+#                    old pin until a person reviews and merges that PR.
+# Manual runs take PUBLISH from the `publish` input; scheduled runs from the repository
+# variable SCENARIO_AUTO_PUBLISH (unset = false).
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"   # Mondays 06:17 UTC
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create a release and a pin PR if every gate is green"
+        type: boolean
+        default: false
+      end:
+        description: "Snapshot end date (YYYY-MM-DD, default today)"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scenario-assets-rebuild
+  cancel-in-progress: false
+
+env:
+  PIPELINES_PG_HOST: localhost
+  PIPELINES_PG_PORT: "5432"
+  PIPELINES_PG_USER: arcus
+  PIPELINES_PG_PASSWORD: pipelines-demo
+  PIPELINES_PG_DB: arcus
+
+jobs:
+  rebuild:
+    name: Download, load, dbt, build, pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      publish: ${{ steps.decide.outputs.publish }}
+      tag: ${{ steps.decide.outputs.tag }}
+      version: ${{ steps.decide.outputs.version }}
+      sha256: ${{ steps.decide.outputs.sha256 }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: arcus
+          POSTGRES_PASSWORD: pipelines-demo
+          POSTGRES_DB: arcus
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U arcus" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            pipelines/requirements.txt
+            backend/requirements*.txt
+
+      - name: Install pipeline dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r pipelines/requirements.txt
+
+      - name: Rebuild (live data, ONNX embedder, every gate)
+        env:
+          END: ${{ inputs.end }}
+        run: python -m pipelines.run all --source live ${END:+--end "$END"}
+
+      - name: Publish decision
+        id: decide
+        if: always()
+        env:
+          PUBLISH: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.publish) || vars.SCENARIO_AUTO_PUBLISH || 'false' }}
+        run: python -m pipelines.publish decide
+
+      - name: Upload candidate archive and reports
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: scenario-assets-candidate
+          path: |
+            pipelines/.data/reports/
+            pipelines/.data/dist/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  publish:
+    name: Release + pin pull request (human merge)
+    needs: rebuild
+    if: needs.rebuild.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Add required reviewers to this environment in the repo settings for a second approval.
+    environment: scenario-assets-publish
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.rebuild.outputs.tag }}
+      VERSION: ${{ needs.rebuild.outputs.version }}
+      SHA256: ${{ needs.rebuild.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            pipelines/requirements.txt
+            backend/requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r pipelines/requirements.txt
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: scenario-assets-candidate
+          path: candidate
+
+      - name: Check the archive is the one the gates passed
+        run: |
+          ARCHIVE="candidate/dist/arcus-scenario-assets-v${VERSION}.tar.gz"
+          echo "${SHA256}  ${ARCHIVE}" | sha256sum --check
+          echo "ARCHIVE=${ARCHIVE}" >> "$GITHUB_ENV"
+
+      - name: Refuse if this release or its pin branch already exists
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG already exists (an unmerged pin PR?). Merge or delete it first."; exit 1
+          fi
+          if git ls-remote --exit-code --heads origin "pipelines/pin-$TAG" >/dev/null; then
+            echo "::error::branch pipelines/pin-$TAG already exists."; exit 1
+          fi
+
+      - name: Pin on a new branch, and prove the pin matches the archive (E15)
+        env:
+          SCENARIO_LOCAL_ARCHIVE: ${{ github.workspace }}/${{ env.ARCHIVE }}
+        run: |
+          git switch -c "pipelines/pin-$TAG"
+          python -m pipelines.publish pin --version "$VERSION" --sha256 "$SHA256"
+          python -m pytest backend/tests/test_scenario_assets.py -v -p no:cacheprovider
+          git diff --stat
+
+      - name: Create the release (the live pin is unchanged until the PR is merged)
+        run: |
+          gh release create "$TAG" "$ARCHIVE" \
+            --title "Scenario Lab assets v${VERSION}" \
+            --notes "Rebuilt by the scenario-assets-rebuild workflow, run ${{ github.run_id }}. SHA256 ${SHA256}. Not live until the pin PR is merged." \
+            --target "${{ github.sha }}"
+
+      - name: Open the pin pull request
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Pin Scenario Lab assets ${TAG}"
+          git push origin "pipelines/pin-$TAG"
+          {
+            echo "Pins \`scenario/fetch_assets.py\` to release \`$TAG\` (SHA256 \`$SHA256\`)."
+            echo
+            echo "Every gate passed in run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}:"
+            echo "checksums, events gate, dbt build + tests, dbt source freshness, parity, calibration gate, pack."
+            echo
+            echo "Render picks this up on its next deploy after merge. Review build_report.md in the run artifact first."
+          } > pr-body.md
+          gh pr create --base main --head "pipelines/pin-$TAG" --title "Pin Scenario Lab assets $TAG" --body-file pr-body.md

@@ -1,0 +1,56 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    description: Loaded by pipelines/loaders/staging.py from a SHA256-verified scenario.data snapshot.
+    tables:
+      - name: raw_manifest
+        description: One row per series in the snapshot's manifest.json.
+        # Data freshness, not load time: how old is the snapshot's own end date (E8).
+        loaded_at_field: "snapshot_end::timestamp"
+        freshness:
+          warn_after: {count: 4, period: day}
+          error_after: {count: 8, period: day}
+        columns:
+          - name: series
+            data_tests: [unique, not_null]
+          - name: sha256
+            data_tests: [unique, not_null]
+          - name: manifest_sha256
+            data_tests: [not_null]
+      - name: raw_prices
+        data_tests:
+          - unique_combination_of:
+              arguments: {columns: [ticker, date]}
+        columns:
+          - name: ticker
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments: {to: "source('raw', 'raw_manifest')", field: series}
+          - name: source_sha256
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments: {to: "source('raw', 'raw_manifest')", field: sha256}
+      - name: raw_factor_series
+        data_tests:
+          - unique_combination_of:
+              arguments: {columns: [series, field, date]}
+        columns:
+          - name: series
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments: {to: "source('raw', 'raw_manifest')", field: series}
+          - name: source_sha256
+            data_tests:
+              - not_null
+              - relationships:
+                  arguments: {to: "source('raw', 'raw_manifest')", field: sha256}
+      - name: raw_events
+        description: scenario/events/*.jsonl as committed. Never edited or invented here.
+        columns:
+          - name: event_id
+            data_tests: [not_null]

@@ -1,0 +1,89 @@
+# Local demo stack: Postgres 16 (warehouse + Airflow metadata) and Airflow 2.10 (LocalExecutor).
+#
+#   docker compose -f pipelines/docker-compose.yml up --build -d
+#   open http://localhost:8080   (admin / admin)  -> trigger scenario_rebuild
+#
+# Never deployed: the live API on Render does not use Postgres or Airflow (pipelines/README.md).
+name: arcus-pipelines
+
+x-airflow: &airflow
+  build:
+    context: ..
+    dockerfile: pipelines/airflow/Dockerfile
+  image: arcus-pipelines-airflow:2.10.5
+  user: "${AIRFLOW_UID:-50000}:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://arcus:pipelines-demo@postgres:5432/airflow
+    AIRFLOW__CORE__DAGS_FOLDER: /opt/arcus/pipelines/airflow/dags
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "false"
+    AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+    ARCUS_ROOT: /opt/arcus
+    PYTHONPATH: /opt/arcus
+    PIPELINES_DATA_DIR: /opt/arcus/pipelines/.data
+    PIPELINES_PG_HOST: postgres
+    PIPELINES_PG_PORT: "5432"
+    PIPELINES_PG_USER: arcus
+    PIPELINES_PG_PASSWORD: pipelines-demo
+    PIPELINES_PG_DB: arcus
+    DBT_BIN: /home/airflow/dbt-venv/bin/dbt
+    # Live runs: BGE ONNX model, fetched by the fetch_embedder task into pipelines/.data.
+    RESEARCH_EMBEDDER_DIR: /opt/arcus/pipelines/.data/research/bge-small-en-v1.5-onnx
+  volumes:
+    - ..:/opt/arcus
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: arcus
+      POSTGRES_PASSWORD: pipelines-demo
+      POSTGRES_DB: arcus
+    ports:
+      - "127.0.0.1:${PIPELINES_PG_PORT:-5435}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arcus -d arcus"]
+      interval: 5s
+      retries: 20
+
+  airflow-init:
+    <<: *airflow
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate &&
+        airflow users create --username admin --password admin --firstname Arcus --lastname Demo \
+          --role Admin --email admin@example.com || true
+    restart: "no"
+
+  airflow-webserver:
+    <<: *airflow
+    command: webserver
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 15s
+      retries: 20
+
+  airflow-scheduler:
+    <<: *airflow
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:

@@ -1,0 +1,10 @@
+# Runtime imports of scenario/, research/embedder.py and pipelines/ inside the Airflow image.
+pandas>=2.0.0
+numpy>=1.24.0
+pydantic>=2.0.0
+requests>=2.31.0,<3.0.0
+yfinance>=0.2.31
+onnxruntime>=1.17.0
+tokenizers>=0.15.0
+psycopg[binary]>=3.2,<4
+pytest>=8.0.0

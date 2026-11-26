@@ -1,0 +1,14 @@
+factor,ordinal,series,field,alignment,change
+SPY,0,SPY,adj_close,reindex,pct
+XLK,1,XLK,adj_close,reindex,pct
+XLF,2,XLF,adj_close,reindex,pct
+XLE,3,XLE,adj_close,reindex,pct
+XLV,4,XLV,adj_close,reindex,pct
+XLI,5,XLI,adj_close,reindex,pct
+XLY,6,XLY,adj_close,reindex,pct
+XLP,7,XLP,adj_close,reindex,pct
+XLU,8,XLU,adj_close,reindex,pct
+XLB,9,XLB,adj_close,reindex,pct
+SOXX,10,SOXX,adj_close,reindex,pct
+DGS10_CHG,11,DGS10,DGS10,asof,diff
+BRENT,12,DCOILBRENTEU,DCOILBRENTEU,asof,pct

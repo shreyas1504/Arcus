@@ -1,0 +1,117 @@
+name: Pipelines
+
+# Data pipeline checks on every push and pull request. Additive to ci.yml: it builds no
+# frontend, deploys nothing and publishes nothing. The end-to-end job runs the full
+# rebuild on a synthetic fixture snapshot, which pipelines.publish never publishes.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipelines-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIPELINES_PG_HOST: localhost
+  PIPELINES_PG_PORT: "5432"
+  PIPELINES_PG_USER: arcus
+  PIPELINES_PG_PASSWORD: pipelines-demo
+
+jobs:
+  tests:
+    name: Loaders, dbt and edge-case tests (Postgres 16)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: arcus
+          POSTGRES_PASSWORD: pipelines-demo
+          POSTGRES_DB: arcus
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U arcus" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            pipelines/requirements.txt
+            backend/requirements*.txt
+
+      - name: Install pipeline dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r pipelines/requirements.txt
+
+      - name: pytest pipelines/tests (E1-E17)
+        env:
+          PIPELINES_REQUIRE_PG: "1"
+          PIPELINES_PG_DB: arcus_test
+        run: python -m pytest pipelines/tests -v -p no:cacheprovider
+
+      - name: End-to-end rebuild on a fixture snapshot
+        env:
+          PIPELINES_PG_DB: arcus
+        run: python -m pipelines.run all --source fixture
+
+      - name: Publish decision (must be artifact only)
+        env:
+          PIPELINES_PG_DB: arcus
+          PUBLISH: "false"
+        run: |
+          python -m pipelines.publish decide | tee decision.json
+          python -c "import json,sys; d=json.load(open('decision.json')); sys.exit(1 if d['publish'] else 0)"
+
+      - name: Upload reports and fixture archive
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: pipelines-fixture-${{ github.run_id }}
+          path: |
+            pipelines/.data/reports/
+            pipelines/.data/dist/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  airflow-dags:
+    name: Airflow DAGs import (Airflow 2.10.5)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install Airflow with its constraints
+        run: |
+          python -m pip install --upgrade pip
+          pip install "apache-airflow==2.10.5" pandas numpy pytest \
+            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.10.5/constraints-3.11.txt"
+
+      - name: DagBag imports with no errors
+        env:
+          PIPELINES_REQUIRE_AIRFLOW: "1"
+          AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+        run: python -m pytest pipelines/tests/test_dag.py -v -p no:cacheprovider
+
+  compose:
+    name: docker compose config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose -f pipelines/docker-compose.yml config --quiet

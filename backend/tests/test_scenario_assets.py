@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import tarfile
 from pathlib import Path
@@ -12,7 +13,11 @@ import pytest
 from scenario import engine, fetch_assets
 
 ROOT = Path(__file__).resolve().parents[2]
-LOCAL_ARCHIVE = ROOT / "scenario/raw/release/arcus-scenario-assets-v1.tar.gz"
+# The archive the pin was taken from, when it is on disk: named after the pinned URL, or
+# SCENARIO_LOCAL_ARCHIVE (the rebuild workflow points it at the archive it just built).
+LOCAL_ARCHIVE = Path(
+    os.getenv("SCENARIO_LOCAL_ARCHIVE", str(ROOT / "scenario/raw/release" / fetch_assets.ASSET_URL.rsplit("/", 1)[-1]))
+)
 
 
 def test_archive_members_are_what_the_engine_loads():
@@ -29,9 +34,12 @@ def test_render_points_the_engine_where_the_fetcher_unpacks():
 
 
 def test_release_url_is_the_pinned_release():
-    assert fetch_assets.ASSET_URL == (
-        "https://github.com/shreyas1504/Arcus/releases/download/scenario-assets-v1/arcus-scenario-assets-v1.tar.gz"
+    # scenario-assets-vN/arcus-scenario-assets-vN.tar.gz, the same N twice; v1 was the first.
+    match = re.fullmatch(
+        r"https://github\.com/shreyas1504/Arcus/releases/download/scenario-assets-v(\d+)/arcus-scenario-assets-v(\d+)\.tar\.gz",
+        fetch_assets.ASSET_URL,
     )
+    assert match and match.group(1) == match.group(2) and int(match.group(1)) >= 1
 
 
 def test_render_build_fetches_scenario_assets_and_keeps_the_feature_on():

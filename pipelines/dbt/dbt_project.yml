@@ -1,0 +1,39 @@
+name: arcus_pipelines
+version: "1.0.0"
+config-version: 2
+profile: arcus_pipelines
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+
+# The same constants as scenario/build_library.py and scenario/enums.py.
+# pipelines/tests/test_contracts.py fails if they drift apart.
+vars:
+  stale_days: 5        # build_library.STALE_DAYS: as-of tolerance for FRED prints (E6)
+  recovery_days: 504   # enums.RECOVERY_DAYS: paths run t = 0..504
+
+seeds:
+  arcus_pipelines:
+    +schema: reference
+    factor_definitions:
+      +column_types: {factor: text, ordinal: integer, series: text, field: text, alignment: text, change: text}
+    required_series:
+      +column_types: {series: text, source: text}
+
+models:
+  arcus_pipelines:
+    staging:
+      +schema: staging
+      +materialized: view
+    intermediate:
+      +schema: intermediate
+      +materialized: table
+    marts:
+      +schema: marts
+      +materialized: table
+
+data_tests:
+  arcus_pipelines:
+    +severity: error

@@ -1,0 +1,124 @@
+version: 2
+
+# accepted_values lists mirror scenario/enums.py; pipelines/tests/test_contracts.py
+# fails if an enum gains a value this file does not list.
+
+models:
+  - name: int_spy_calendar
+    columns:
+      - name: cal_date
+        data_tests: [unique, not_null]
+      - name: pos
+        data_tests: [unique, not_null]
+
+  - name: int_factor_levels
+    data_tests:
+      - unique_combination_of:
+          arguments: {columns: [factor, pos]}
+    columns:
+      - name: factor
+        data_tests:
+          - relationships:
+              arguments: {to: "ref('dim_factors')", field: factor}
+
+  - name: dim_factors
+    columns:
+      - name: factor
+        data_tests: [unique, not_null]
+      - name: ordinal
+        data_tests: [unique, not_null]
+      - name: alignment
+        data_tests:
+          - accepted_values:
+              arguments: {values: [reindex, asof]}
+      - name: change
+        data_tests:
+          - accepted_values:
+              arguments: {values: [pct, diff]}
+
+  - name: dim_events
+    description: One row per curated event from scenario/events/*.jsonl.
+    columns:
+      - name: event_id
+        data_tests: [unique, not_null]   # E9: a duplicate id fails here
+      - name: event_date
+        data_tests: [not_null]
+      - name: day0_pos
+        description: NULL when the event date is not an SPY trading day.
+        data_tests: [not_null]
+      - name: start_pos
+        data_tests:
+          - in_range:
+              arguments: {min_value: 0, max_value: 100000}
+      - name: category
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [geopolitical_conflict, terrorism, trade_tariffs, monetary_policy, fiscal_debt,
+                         financial_credit, energy_oil, pandemic_health, disaster_supply, tech_sector,
+                         election_political]
+      - name: nature
+        data_tests:
+          - accepted_values:
+              arguments: {values: [adverse, favorable]}
+      - name: split
+        data_tests:
+          - accepted_values:
+              arguments: {values: [dev, holdout]}
+      - name: onset
+        data_tests:
+          - accepted_values:
+              arguments: {values: [sudden, gradual]}
+
+  - name: fct_factor_returns
+    data_tests:
+      - unique_combination_of:
+          arguments: {columns: [factor, pos]}
+    columns:
+      - name: cal_date
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('int_spy_calendar')", field: cal_date}
+      - name: factor
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('dim_factors')", field: factor}
+
+  - name: fct_event_factor_paths
+    data_tests:
+      - unique_combination_of:
+          arguments: {columns: [event_id, factor, t]}
+    columns:
+      - name: event_id
+        data_tests:
+          - not_null
+          - relationships:
+              arguments: {to: "ref('dim_events')", field: event_id}
+      - name: factor
+        data_tests:
+          - relationships:
+              arguments: {to: "ref('dim_factors')", field: factor}
+      - name: t
+        data_tests:
+          - in_range:
+              arguments: {min_value: 0, max_value: "{{ var('recovery_days') }}"}
+
+  - name: dim_data_freshness
+    columns:
+      - name: series
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments: {to: "ref('required_series')", field: series}
+      - name: source
+        data_tests:
+          - accepted_values:
+              arguments: {values: [yfinance, fred, gpr, epu]}
+      - name: is_stale
+        description: E8. Any stale series fails the build, so nothing downstream (pack, publish) runs.
+        data_tests:
+          - accepted_values:
+              arguments: {values: [false], quote: false}

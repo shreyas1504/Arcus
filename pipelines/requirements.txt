@@ -1,0 +1,10 @@
+# Pipelines (Postgres + dbt + loaders + tests). Never installed on Render: the API keeps
+# using backend/requirements-research.txt only (pipelines/tests/test_contracts.py checks).
+#
+#   python3.11 -m venv .venv-pipeline && .venv-pipeline/bin/pip install -r pipelines/requirements.txt
+-r ../backend/requirements-research.txt
+dbt-core>=1.10,<2
+dbt-postgres>=1.9,<2
+psycopg[binary]>=3.2,<4
+pytest>=8.0.0
+pyyaml>=6.0
