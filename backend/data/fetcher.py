@@ -1,6 +1,7 @@
 # ── backend/data/fetcher.py ────────────────────────────────────────────────
 # All yfinance I/O. Ported from src/data/fetcher.py.
-# Uses subprocess isolation to avoid rate-limit state in long-running servers.
+# Downloads run inside the server process (backend/data/yf_fetch.py); a fresh
+# subprocess is only the fallback when an in-process download returns nothing.
 # Includes in-memory cache to avoid repeated API calls.
 
 import os
@@ -19,18 +20,44 @@ import pandas as pd
 logger = logging.getLogger("pulse.fetcher")
 
 
-# ── One fetch subprocess at a time ───────────────────────────────────────────
-# Every Yahoo download runs in a child Python process that imports yfinance and
-# pandas: about 66 MB each while it runs. The Results page asks for prices and
-# the benchmark at once, and two children on top of a warm Research index pushed
-# the 512 MB Render instance out of memory. Running them one after another keeps
-# the peak to a single child; callers just wait their turn.
+# ── In-process first, clean subprocess as the fallback ───────────────────────
+# Downloads used to start a child Python process each time. On the 0.1 CPU /
+# 512 MB Render instance that cost seconds of interpreter start-up per download
+# and about 66 MB per child while it ran; two at once on top of a warm Research
+# index ran the instance out of memory.
+#
+# Now the download runs in this process (yfinance is already used in-process by
+# get_latest_prices and the Scenario Lab engine). If it returns nothing at all,
+# for example because this process's Yahoo session is rate-limited, the same code
+# is retried once in a fresh subprocess with a clean session, one at a time.
 _fetch_gate = threading.Semaphore(1)
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def _run_fetch_subprocess(*args, **kwargs) -> subprocess.CompletedProcess:
     with _fetch_gate:
         return subprocess.run(*args, **kwargs)
+
+
+def _fetch_payload(kind: str, args: list, timeout: int) -> dict:
+    """The yf_fetch payload for `kind`: in-process, else from a clean subprocess."""
+    from backend.data import yf_fetch
+
+    try:
+        payload = yf_fetch.run(kind, *args)
+        if yf_fetch.usable(kind, payload):
+            return payload
+        logger.warning(f"  {kind}: in-process download returned no data, retrying in a clean subprocess")
+    except Exception as exc:
+        logger.warning(f"  {kind}: in-process download failed ({exc}), retrying in a clean subprocess")
+
+    proc = _run_fetch_subprocess(
+        [sys.executable, "-m", "backend.data.yf_fetch", kind, json.dumps(args)],
+        capture_output=True, text=True, timeout=timeout, cwd=_REPO_ROOT,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"subprocess error: {proc.stderr[:300]}")
+    return json.loads(proc.stdout)
 
 
 # ── In-memory price cache ────────────────────────────────────────────────────
@@ -89,38 +116,7 @@ def _cache_key(tickers: list[str], start, end) -> str:
     return hashlib.md5(raw.encode()).hexdigest()
 
 
-# ── Subprocess-based yfinance fetch ──────────────────────────────────────────
-
-_FETCH_SCRIPT = '''
-import sys, json
-import yfinance as yf
-
-tickers = json.loads(sys.argv[1])
-start = sys.argv[2]
-end = sys.argv[3]
-
-result = {"frames": {}, "errors": {}}
-for ticker in tickers:
-    try:
-        t = yf.Ticker(ticker)
-        hist = t.history(start=start, end=end)
-        if hist.empty:
-            result["errors"][ticker] = "empty response"
-        elif "Close" not in hist.columns:
-            result["errors"][ticker] = f"unexpected columns: {list(hist.columns)}"
-        else:
-            # Send back as JSON: list of [timestamp_ms, price] pairs
-            data = []
-            for idx, val in hist["Close"].items():
-                ts = int(idx.timestamp() * 1000) if hasattr(idx, 'timestamp') else str(idx)
-                data.append([ts, float(val)])
-            result["frames"][ticker] = data
-    except Exception as exc:
-        result["errors"][ticker] = str(exc)
-
-print(json.dumps(result))
-'''
-
+# ── Price history ────────────────────────────────────────────────────────────
 
 def download_prices(tickers: list[str], start, end) -> tuple[pd.DataFrame, dict]:
     """Download price data using a subprocess to avoid rate-limit issues.
@@ -153,18 +149,7 @@ def download_prices(tickers: list[str], start, end) -> tuple[pd.DataFrame, dict]
         logger.info(f"download_prices: cache miss, downloading. tickers={tickers}, start={start}, end={end}")
 
         try:
-            proc = _run_fetch_subprocess(
-                [sys.executable, "-c", _FETCH_SCRIPT, json.dumps(tickers), str(start), str(end)],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-
-            if proc.returncode != 0:
-                logger.error(f"  Subprocess failed: {proc.stderr[:500]}")
-                return pd.DataFrame(), {t: f"subprocess error: {proc.stderr[:200]}" for t in tickers}
-
-            data = json.loads(proc.stdout)
+            data = _fetch_payload("prices", [list(tickers), str(start), str(end)], timeout=120)
             frames_raw = data.get("frames", {})
             errors = data.get("errors", {})
 
@@ -228,48 +213,22 @@ def download_benchmark(ticker: str, start, end) -> pd.Series:
 
         logger.info(f"download_benchmark: cache miss, downloading {ticker}, {start} to {end}")
 
-        script = '''
-import sys, json
-import yfinance as yf
-ticker = sys.argv[1]
-start = sys.argv[2]
-end = sys.argv[3]
-try:
-    t = yf.Ticker(ticker)
-    hist = t.history(start=start, end=end)
-    if hist.empty or "Close" not in hist.columns:
-        print(json.dumps({"error": "empty or no Close"}))
-    else:
-        data = []
-        for idx, val in hist["Close"].items():
-            ts = int(idx.timestamp() * 1000) if hasattr(idx, "timestamp") else str(idx)
-            data.append([ts, float(val)])
-        print(json.dumps({"data": data}))
-except Exception as e:
-    print(json.dumps({"error": str(e)}))
-'''
         try:
-            proc = _run_fetch_subprocess(
-                [sys.executable, "-c", script, ticker, str(start), str(end)],
-                capture_output=True, text=True, timeout=60,
-            )
-            if proc.returncode == 0:
-                result = json.loads(proc.stdout)
-                if "data" in result and result["data"]:
-                    pairs = result["data"]
-                    dates = [pd.Timestamp(ts, unit="ms") for ts, _ in pairs]
-                    values = [v for _, v in pairs]
-                    series = pd.Series(values, index=dates, name=ticker)
-                    if series.index.tz is not None:
-                        series.index = series.index.tz_convert(None)
-                    series.index = pd.DatetimeIndex(series.index).normalize()
-                    _benchmark_cache[key] = (datetime.now(), series.copy())
-                    logger.info(f"  Benchmark success: {len(series)} rows")
-                    return series
-                else:
-                    logger.warning(f"  Benchmark error: {result.get('error', 'unknown')}")
+            result = _fetch_payload("benchmark", [ticker, str(start), str(end)], timeout=60)
+            if result.get("data"):
+                pairs = result["data"]
+                dates = [pd.Timestamp(ts, unit="ms") for ts, _ in pairs]
+                values = [v for _, v in pairs]
+                series = pd.Series(values, index=dates, name=ticker)
+                if series.index.tz is not None:
+                    series.index = series.index.tz_convert(None)
+                series.index = pd.DatetimeIndex(series.index).normalize()
+                _benchmark_cache[key] = (datetime.now(), series.copy())
+                logger.info(f"  Benchmark success: {len(series)} rows")
+                return series
+            logger.warning(f"  Benchmark error: {result.get('error', 'unknown')}")
         except Exception as exc:
-            logger.error(f"  Benchmark subprocess error: {exc}")
+            logger.error(f"  Benchmark download error: {exc}")
 
         return pd.Series(dtype=float)
 
@@ -396,55 +355,8 @@ _ohlcv_cache: dict[str, tuple[datetime, dict, dict]] = {}
 _OHLCV_CACHE_TTL = 21600  # 6 hours — matches the event-study cache
 
 _earnings_cache: dict[str, tuple[datetime, dict, dict]] = {}
+_earnings_ticker_cache: dict[tuple[str, int], tuple[datetime, list]] = {}
 _EARNINGS_CACHE_TTL = 21600  # 6 hours
-
-_OHLCV_SCRIPT = '''
-import sys, json
-import yfinance as yf
-
-tickers = json.loads(sys.argv[1])
-start = sys.argv[2]
-end = sys.argv[3]
-
-result = {"frames": {}, "errors": {}}
-for ticker in tickers:
-    try:
-        hist = yf.Ticker(ticker).history(start=start, end=end)
-        if hist.empty or "Close" not in hist.columns or "Volume" not in hist.columns:
-            result["errors"][ticker] = "empty response"
-            continue
-        rows = []
-        for idx, row in hist.iterrows():
-            ts = int(idx.timestamp() * 1000)
-            rows.append([ts, float(row["Close"]), float(row["Volume"])])
-        result["frames"][ticker] = rows
-    except Exception as exc:
-        result["errors"][ticker] = str(exc)
-
-print(json.dumps(result))
-'''
-
-_EARNINGS_SCRIPT = '''
-import sys, json
-import yfinance as yf
-
-tickers = json.loads(sys.argv[1])
-limit = int(sys.argv[2])
-
-result = {"dates": {}, "errors": {}}
-for ticker in tickers:
-    try:
-        df = yf.Ticker(ticker).get_earnings_dates(limit=limit)
-        if df is None or df.empty:
-            result["errors"][ticker] = "no earnings dates"
-            continue
-        result["dates"][ticker] = [idx.isoformat() for idx in df.index]
-    except Exception as exc:
-        result["errors"][ticker] = str(exc)
-
-print(json.dumps(result))
-'''
-
 
 def download_ohlcv(tickers: list[str], start, end) -> tuple[dict[str, pd.DataFrame], dict]:
     """Download daily Close + Volume per ticker.
@@ -470,15 +382,7 @@ def download_ohlcv(tickers: list[str], start, end) -> tuple[dict[str, pd.DataFra
 
         logger.info(f"download_ohlcv: downloading {tickers} {start}..{end}")
         try:
-            proc = _run_fetch_subprocess(
-                [sys.executable, "-c", _OHLCV_SCRIPT, json.dumps(tickers), str(start), str(end)],
-                capture_output=True, text=True, timeout=180,
-            )
-            if proc.returncode != 0:
-                logger.error(f"  OHLCV subprocess failed: {proc.stderr[:300]}")
-                return {}, {t: "subprocess error" for t in tickers}
-
-            payload = json.loads(proc.stdout)
+            payload = _fetch_payload("ohlcv", [list(tickers), str(start), str(end)], timeout=180)
             errors = payload.get("errors", {})
             frames: dict[str, pd.DataFrame] = {}
             for ticker, rows in payload.get("frames", {}).items():
@@ -525,20 +429,22 @@ def get_earnings_dates(tickers: list[str], limit: int = 12) -> tuple[dict[str, l
 
         logger.info(f"get_earnings_dates: downloading {tickers} (limit={limit})")
         try:
-            proc = _run_fetch_subprocess(
-                [sys.executable, "-c", _EARNINGS_SCRIPT, json.dumps(tickers), str(limit)],
-                capture_output=True, text=True, timeout=180,
-            )
-            if proc.returncode != 0:
-                logger.error(f"  Earnings subprocess failed: {proc.stderr[:300]}")
-                return {}, {t: "subprocess error" for t in tickers}
-
-            payload = json.loads(proc.stdout)
-            errors = payload.get("errors", {})
-            dates = {
-                ticker: [pd.Timestamp(v) for v in values]
-                for ticker, values in payload.get("dates", {}).items()
-            }
+            # Reuse tickers fetched for another portfolio; download only the rest.
+            now = datetime.now()
+            dates: dict[str, list] = {}
+            for ticker in tickers:
+                hit = _earnings_ticker_cache.get((ticker, int(limit)))
+                if hit and (now - hit[0]).total_seconds() < _EARNINGS_CACHE_TTL:
+                    dates[ticker] = list(hit[1])
+            missing = [ticker for ticker in tickers if ticker not in dates]
+            errors: dict = {}
+            if missing:
+                payload = _fetch_payload("earnings", [missing, int(limit)], timeout=180)
+                errors = payload.get("errors", {})
+                for ticker, values in payload.get("dates", {}).items():
+                    dates[ticker] = [pd.Timestamp(v) for v in values]
+                    _earnings_ticker_cache[(ticker, int(limit))] = (now, list(dates[ticker]))
+            dates = {ticker: dates[ticker] for ticker in tickers if ticker in dates}  # the request's order
             _earnings_cache[key] = (datetime.now(), {t: list(v) for t, v in dates.items()}, dict(errors))
             return dates, errors
 

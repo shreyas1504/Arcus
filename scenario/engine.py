@@ -77,6 +77,7 @@ import math
 import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from functools import lru_cache
@@ -472,6 +473,26 @@ class WhatIfEngine:
         except (TypeError, ValueError):
             return math.nan
 
+    @classmethod
+    def _closes(cls, series: pd.Series | None, dates: Sequence[date | None], observed: Sequence[bool]) -> np.ndarray:
+        """_close for every observed date at once (NaN elsewhere).
+
+        One reindex instead of a pandas lookup per day: a replay reads about 500 closes per
+        holding per event, which was most of a request's CPU time on a small instance.
+        """
+        out = np.full(len(dates), math.nan)
+        wanted = [i for i, ok in enumerate(observed) if ok]
+        if series is None or not wanted:
+            return out
+        index = series.index
+        if isinstance(index, pd.DatetimeIndex) and index.is_unique and index.tz is None and series.dtype.kind in "fiu":
+            stamps = pd.DatetimeIndex([dates[i] for i in wanted])
+            out[wanted] = series.reindex(stamps).to_numpy(dtype=float)
+        else:  # anything unusual: the exact per-day rule
+            for i in wanted:
+                out[i] = cls._close(series, dates[i])
+        return out
+
     def _holding_21d(
         self, series: pd.Series | None, fit: BetaFit | None, event_index: int
     ) -> tuple[float, ImpactSource] | None:
@@ -503,7 +524,7 @@ class WhatIfEngine:
         observed = [d is not None and d < as_of for d in dates]
         n_obs = sum(observed)
         series = prices[ticker] if ticker in prices.columns else None
-        closes = np.array([self._close(series, d) if ok else math.nan for d, ok in zip(dates, observed)])
+        closes = self._closes(series, dates, observed)
         use_actual = self.calibration.settings.use_actual or ticker not in fits
         if use_actual and n_obs and np.all(np.isfinite(closes[:n_obs])) and closes[0] > 0:
             return closes / closes[0] - 1.0, "actual"
@@ -908,60 +929,111 @@ def _calibration_path(assets_dir: Path) -> Path:
     return shipped if shipped.exists() else ROOT / "eval" / "calibration.json"
 
 
-_price_cache: dict[tuple, pd.Series] = {}
+_price_cache: dict[tuple[str, date], tuple[date, pd.Series]] = {}  # (ticker, end) -> (fetched from, closes)
 _sector_cache: dict[str, Sector] = {}
 
 
+def _download_adjusted_close(ticker: str, start: date, end: date) -> pd.Series | None:
+    import yfinance as yf
+
+    # Ticker.history, not yf.download: download keeps module-level state and is not safe
+    # to call from several threads at once. Both return the same unadjusted bars and
+    # Adj Close (checked value for value over full histories).
+    try:
+        bars = yf.Ticker(ticker).history(
+            start=start.isoformat(),
+            end=(end + timedelta(days=1)).isoformat(),
+            auto_adjust=False,
+            actions=False,
+        )
+    except Exception:  # noqa: BLE001 - an unavailable ticker is skipped and reported, never filled
+        return None
+    if bars is None or bars.empty or "Adj Close" not in bars.columns:
+        return None
+    series = bars["Adj Close"].dropna()
+    series.index = pd.DatetimeIndex(series.index).tz_localize(None).normalize()
+    return series
+
+
+# One full history per ticker per day, sliced for each request. A request's start date
+# depends on which past events its question matches, so caching by start re-downloaded
+# every holding whenever a question reached back to an earlier event.
+HISTORY_START = date(1998, 12, 1)  # before the first library event
+
+
+def _histories(tickers: list[str], start: date, end: date) -> dict[str, pd.Series]:
+    """Cached adjusted closes from min(start, HISTORY_START) to `end`, per ticker."""
+    fetch_from = min(start, HISTORY_START)
+    wanted = list(dict.fromkeys(tickers))
+    missing = [t for t in wanted if (t, end) not in _price_cache or _price_cache[(t, end)][0] > fetch_from]
+    if missing:
+        with ThreadPoolExecutor(max_workers=min(len(missing), 6)) as pool:
+            downloads = pool.map(lambda t: _download_adjusted_close(t, fetch_from, end), missing)
+            for ticker, series in zip(missing, downloads):
+                if series is not None:
+                    _price_cache[(ticker, end)] = (fetch_from, series)
+        for key in [k for k in _price_cache if k[1] < end]:  # yesterday's histories
+            _price_cache.pop(key, None)
+    return {t: _price_cache[(t, end)][1] for t in wanted if (t, end) in _price_cache}
+
+
 def yahoo_adjusted_closes(tickers: list[str], start: date, end: date) -> pd.DataFrame:
-    """Adjusted closes per ticker, downloaded one ticker at a time and never filled.
+    """Adjusted closes per ticker from `start`, one download per ticker and never filled.
 
     (backend.data.fetcher.download_prices drops every date on which any ticker is
     missing, which would erase history before the youngest holding listed.)
+    Tickers not yet cached are downloaded concurrently: the wait is network-bound.
     """
-    import yfinance as yf
-
+    histories = _histories(tickers, start, end)
+    first = pd.Timestamp(start)
     columns = {}
     for ticker in tickers:
-        key = (ticker, start, end)
-        if key not in _price_cache:
-            bars = yf.download(
-                ticker,
-                start=start.isoformat(),
-                end=(end + timedelta(days=1)).isoformat(),
-                auto_adjust=False,
-                actions=False,
-                progress=False,
-                threads=False,
-            )
-            if bars is None or bars.empty:
-                continue
-            if isinstance(bars.columns, pd.MultiIndex):
-                bars = bars.xs(ticker, axis=1, level=-1)
-            series = bars["Adj Close"].dropna()
-            series.index = pd.DatetimeIndex(series.index).tz_localize(None).normalize()
-            _price_cache[key] = series
-        columns[ticker] = _price_cache[key]
+        if ticker in histories:
+            series = histories[ticker]
+            columns[ticker] = series[series.index >= first]
     return pd.DataFrame(columns)
 
 
-def yahoo_sectors(tickers: list[str]) -> dict[str, Sector]:
-    """Sector per ticker from yfinance sector and industry; unknown tickers are omitted."""
+def prefetch_holdings(tickers: list[str], as_of: date | None = None) -> list[str]:
+    """Warm the price and sector caches for these tickers; returns the ones with prices.
+
+    Called in the background when a portfolio is analysed, so the first Scenario Lab
+    question does not wait for every holding's full history. Never raises.
+    """
+    try:
+        clean = list(dict.fromkeys(t.strip().upper().replace(".", "-") for t in tickers if t and t.strip()))
+        if not clean:
+            return []
+        loaded = _histories(clean, HISTORY_START, as_of or date.today())
+        yahoo_sectors(clean)
+        return list(loaded)
+    except Exception:  # noqa: BLE001 - a warm-up must never break anything
+        return []
+
+
+def _lookup_sector(ticker: str) -> Sector | None:
     import yfinance as yf
 
     from scenario.enums import sector_from_yfinance
 
-    out = {}
-    for ticker in tickers:
-        if ticker not in _sector_cache:
-            try:
-                info = yf.Ticker(ticker).info or {}
-            except Exception:  # noqa: BLE001 - unknown sector -> factors flag "sector_unknown"
-                continue
-            if not info.get("sector"):
-                continue
-            _sector_cache[ticker] = sector_from_yfinance(info.get("sector"), info.get("industry"))
-        out[ticker] = _sector_cache[ticker]
-    return out
+    try:
+        info = yf.Ticker(ticker).info or {}
+    except Exception:  # noqa: BLE001 - unknown sector -> factors flag "sector_unknown"
+        return None
+    if not info.get("sector"):
+        return None
+    return sector_from_yfinance(info.get("sector"), info.get("industry"))
+
+
+def yahoo_sectors(tickers: list[str]) -> dict[str, Sector]:
+    """Sector per ticker from yfinance sector and industry; unknown tickers are omitted."""
+    missing = [t for t in dict.fromkeys(tickers) if t not in _sector_cache]
+    if missing:
+        with ThreadPoolExecutor(max_workers=min(len(missing), 6)) as pool:
+            for ticker, sector in zip(missing, pool.map(_lookup_sector, missing)):
+                if sector is not None:
+                    _sector_cache[ticker] = sector
+    return {t: _sector_cache[t] for t in tickers if t in _sector_cache}
 
 
 def build_default_engine(assets_dir: Path | None = None) -> WhatIfEngine:

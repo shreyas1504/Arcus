@@ -4,7 +4,32 @@
 #   uvicorn backend.main:app --reload --port 8000
 
 import logging
+import os
+import threading
 logging.basicConfig(level=logging.INFO)
+
+
+def _cap_malloc_arenas() -> None:
+    """Limit glibc to two malloc arenas, before any worker thread allocates.
+
+    glibc gives threads their own arenas (up to 8 per core) and rarely returns their
+    freed memory to the system. With the request threadpool and the download threads
+    that cost about 60 MB on the 512 MB Render instance: measured peak private memory
+    443 MB without the cap, 385 MB with it. Same effect as MALLOC_ARENA_MAX=2, which
+    wins if it is set. Does nothing where glibc is not the allocator (macOS, musl).
+    """
+    if os.environ.get("MALLOC_ARENA_MAX"):
+        return
+    try:
+        import ctypes
+
+        M_ARENA_MAX = -8
+        ctypes.CDLL("libc.so.6").mallopt(M_ARENA_MAX, 2)
+    except Exception:  # noqa: BLE001 - not glibc: nothing to tune
+        pass
+
+
+_cap_malloc_arenas()
 
 from fastapi import FastAPI  # type: ignore
 from fastapi.concurrency import run_in_threadpool  # type: ignore
@@ -62,6 +87,22 @@ async def warm_research_index():
             logging.getLogger(__name__).warning(
                 "Arcus Research is enabled but its Chroma index is unavailable"
             )
+
+
+def _warm_request_path() -> None:
+    """Pay the one-time import cost before the first visitor does: yfinance and scipy
+    take several seconds each to import on a 0.1 CPU instance."""
+    try:
+        import scipy.optimize  # noqa: F401
+        import yfinance  # noqa: F401
+    except Exception as exc:  # noqa: BLE001 - warming is best effort
+        logging.getLogger(__name__).warning("warm-up imports failed: %s", exc)
+
+
+@app.on_event("startup")
+async def warm_request_path():
+    # In a background thread, so the server starts answering /health straight away.
+    threading.Thread(target=_warm_request_path, name="warm-request-path", daemon=True).start()
 
 
 @app.get("/")

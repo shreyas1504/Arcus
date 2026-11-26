@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,43 @@ DEFAULT_RATE_DB = Path(
 
 def scenario_enabled() -> bool:
     return os.getenv("SCENARIO_ENABLED", "false").lower() in {"1", "true", "yes", "on"}
+
+
+PREFETCH_DELAY_SECONDS = 15.0  # after the Results page and News Impact have loaded
+_prefetch_lock = threading.Lock()
+_prefetching: set[frozenset[str]] = set()
+
+
+def prefetch_in_background(tickers: list[str], delay: float = PREFETCH_DELAY_SECONDS) -> bool:
+    """Warm Scenario Lab's price and sector caches for a portfolio that was just analysed.
+
+    Starts after `delay` seconds, so it does not compete with the Results page's own
+    requests, and runs at most once at a time per set of tickers. Returns whether a
+    warm-up was scheduled. Never raises and never changes any response.
+    """
+    if not scenario_enabled() or not tickers:
+        return False
+    key = frozenset(t.strip().upper() for t in tickers if t and t.strip())
+    with _prefetch_lock:
+        if not key or key in _prefetching:
+            return False
+        _prefetching.add(key)
+
+    def work() -> None:
+        try:
+            from scenario.engine import prefetch_holdings
+
+            prefetch_holdings(sorted(key))
+        except Exception as exc:  # noqa: BLE001 - a warm-up is best effort
+            logger.warning("Scenario Lab warm-up failed: %s", exc)
+        finally:
+            with _prefetch_lock:
+                _prefetching.discard(key)
+
+    timer = threading.Timer(delay, work)
+    timer.daemon = True
+    timer.start()
+    return True
 
 
 def get_quota() -> DailyQuota:

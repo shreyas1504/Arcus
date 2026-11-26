@@ -68,6 +68,17 @@ def _build_analyze_request(req: V2PortfolioRequest) -> AnalyzeRequest:
 
 
 # ── POST /api/v2/portfolio/analyze ────────────────────────────────────────
+
+def _warm_scenario_lab(tickers: list[str]) -> None:
+    """After a successful analysis, start loading these holdings for Scenario Lab."""
+    try:
+        from backend.routers.scenario import prefetch_in_background
+
+        prefetch_in_background(list(tickers))
+    except Exception:  # noqa: BLE001 - optional: analysis must not depend on it
+        pass
+
+
 @router.post("/analyze")
 def v2_analyze(req: V2PortfolioRequest):
     """Reshape the analyze response to match the new frontend's expected format."""
@@ -78,6 +89,7 @@ def v2_analyze(req: V2PortfolioRequest):
 
         m = raw["metrics"]
         tickers = raw["tickers"]
+        _warm_scenario_lab(tickers)
         weights = raw.get("weights", [1.0 / len(tickers)] * len(tickers))
 
         # Build performance data (portfolio weighted line + benchmark)
