@@ -40,7 +40,7 @@ def test_dagbag_imports_without_errors():
 
 
 def test_e13_rebuild_dag_is_a_straight_chain_of_the_pipeline_steps():
-    dag = _airflow().get_dag("scenario_rebuild")
+    dag = _airflow().dags["scenario_rebuild"]  # parsed DAG; get_dag() would query the metadata DB
     order = [*STEPS, "publish_decision"]
     assert [t.task_id for t in dag.topological_sort()] == order
     for upstream, downstream in zip(order, order[1:]):
