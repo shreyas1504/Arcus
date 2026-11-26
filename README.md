@@ -69,6 +69,15 @@ Arcus was built on one observation: retail investors have access to the same raw
 | **Recharts** | Interactive financial charts |
 | **Shadcn/ui** | Accessible component library |
 
+### Data pipelines (offline, never on the request path)
+| Tool | Purpose |
+|---|---|
+| **Postgres 16** | Warehouse for the Scenario Lab rebuild: raw staging tables and dbt marts |
+| **dbt** | Staging → intermediate → mart models, plus data tests and source freshness |
+| **Apache Airflow 2.10** | Orchestrates the rebuild locally in Docker (LocalExecutor) |
+| **Docker Compose** | Runs Postgres and Airflow locally for demos and development |
+| **GitHub Actions** | Pipeline tests on every push, a weekly gated rebuild, release and pin PR |
+
 ---
 
 ## Architecture
@@ -84,12 +93,14 @@ flowchart LR
         ChatAPI["/api/v2/chat"]
         NewsAPI["/api/news/*"]
         ResearchAPI["/api/research/*"]
+        ScenarioAPI["/api/scenario/*"]
     end
 
     Pages --> PortfolioAPI
     Pages --> ChatAPI
     Pages --> NewsAPI
     Pages --> ResearchAPI
+    Pages --> ScenarioAPI
 
     PortfolioAPI --> Analytics["Risk metrics · Monte Carlo · optimizer"]
     Analytics --> Yahoo[("Yahoo Finance")]
@@ -104,12 +115,20 @@ flowchart LR
     Nemotron --> Validator["Citation + number validator"]
     ResearchAPI --> Quota[("SQLite: 20 questions/day")]
     SEC[("SEC EDGAR")] -. "offline: ingest → chunk → embed" .-> Chroma
+
+    ScenarioAPI --> Engine["Replay engine: precedents · factor betas · paths"]
+    Engine --> Library[("Event library: library.npz + calibration")]
+    Engine --> Yahoo
+    Pipeline["Data pipelines: Postgres · dbt · Airflow (offline)"] -. "gated release + pin PR, human merge" .-> Library
 ```
 
 Portfolio analytics, News Impact and Arcus AI work from live market data and
 the user's portfolio. Arcus Research works from a prebuilt index of SEC filings
 and sits behind feature flags (`RESEARCH_ENABLED` on the backend,
-`VITE_ENABLE_RESEARCH` on the frontend).
+`VITE_ENABLE_RESEARCH` on the frontend). Scenario Lab reads a prebuilt event
+library that Render downloads at build time from a SHA256-pinned GitHub release.
+The [data pipelines](#data-pipelines-postgres--dbt--airflow) rebuild that library
+offline; Postgres, dbt and Airflow are never on the API's request path.
 
 ---
 
@@ -218,6 +237,22 @@ Arcus/
 │   ├── fetch_assets.py         # Build-time download of the published index
 │   ├── qa.py                   # Retrieval, Nemotron, grounding validator
 │   └── eval/                   # 30-question benchmark + live edge cases
+├── scenario/
+│   ├── events/                 # 144 curated, cross-verified shocks (JSONL)
+│   ├── data.py                 # Market data snapshot, SHA256 manifest
+│   ├── build_library.py        # Factor paths, context, embeddings -> assets
+│   ├── engine.py               # Replay engine behind /api/scenario/*
+│   ├── backtest.py             # Dev/holdout backtest and calibration
+│   └── fetch_assets.py         # Build-time download of the pinned library release
+├── pipelines/                  # Offline rebuild: Postgres + dbt + Airflow (see pipelines/README.md)
+│   ├── loaders/                # Download, SHA256 verify, Postgres staging load
+│   ├── dbt/                    # Staging, intermediate and mart models + data tests
+│   ├── airflow/                # Dockerfile and DAGs (scenario_rebuild, research phase 2)
+│   ├── run.py                  # The pipeline steps, shared by Airflow, Actions and the CLI
+│   ├── parity.py               # SQL marts must equal the Python library build
+│   ├── publish.py              # Publish decision + pin rewrite
+│   ├── docker-compose.yml      # Postgres 16 + Airflow 2.10
+│   └── tests/                  # Edge-case tests E1-E17
 ├── automation/n8n/             # Weekday filings-digest workflow + setup guide
 ├── frontend/
 │   ├── src/
@@ -229,7 +264,10 @@ Arcus/
 │   └── package.json
 └── .github/
     └── workflows/
-        └── ci.yml              # Tests, build, and deploy to GitHub Pages
+        ├── ci.yml              # Tests, build, and deploy to GitHub Pages
+        ├── pipelines.yml       # Pipeline tests, fixture rebuild, Airflow DAG import (every push)
+        ├── scenario-assets-rebuild.yml  # Weekly / manual gated rebuild, release + pin PR
+        └── keep-backend-warm.yml        # Pings Render so the free instance stays awake
 ```
 
 ---
@@ -494,6 +532,114 @@ export SCENARIO_ENABLED=true VITE_ENABLE_SCENARIOS=true
 
 To serve from the published library instead of rebuilding it, run
 `python -m scenario.fetch_assets`.
+
+---
+
+## Data Pipelines (Postgres + dbt + Airflow)
+
+The Scenario Lab library is a build artifact. `pipelines/` rebuilds it from fresh
+market data behind a chain of tests, and a new library reaches users only after a person
+merges a pull request. It's a separate, offline system: the API never queries Postgres,
+and Render never installs dbt or Airflow. The full guide, with the interview walkthrough,
+is in [`pipelines/README.md`](pipelines/README.md).
+
+### Pipeline architecture
+
+```mermaid
+flowchart LR
+    subgraph Sources["Sources"]
+        YF[("Yahoo Finance: SPY, 9 sector ETFs, SOXX")]
+        FRED[("FRED: 10y, Brent, VIX, credit spread")]
+        IDX[("GPR + EPU daily indexes")]
+        EV[("scenario/events/*.jsonl: 144 curated shocks")]
+    end
+
+    subgraph Load["Ingest (pipelines/loaders)"]
+        DL["acquire: scenario.data download, retries, per-series report"]
+        VF["verify: SHA256 + rows/first/last vs manifest"]
+        EG["events_gate: test_scenario_events.py"]
+        ST["load: raw_* tables, one transaction"]
+    end
+
+    subgraph WH["Postgres 16 warehouse (dbt)"]
+        RAW[("raw: raw_prices · raw_factor_series · raw_events · raw_manifest")]
+        STG["staging views"]
+        INT["intermediate: SPY calendar, factor levels with 5-day as-of rule"]
+        MART[("marts: dim_events · fct_factor_returns · fct_event_factor_paths · dim_data_freshness")]
+        TST{{"dbt tests + source freshness"}}
+    end
+
+    subgraph Build["Build and gates"]
+        BL["scenario.build_library (unchanged, ONNX BGE)"]
+        PAR{{"parity: SQL marts == library arrays"}}
+        CAL{{"calibration gate: same holdout events"}}
+        PK["pack: scenario.fetch_assets --pack"]
+        CMP["compare with the pinned live release"]
+    end
+
+    YF --> DL
+    FRED --> DL
+    IDX --> DL
+    DL --> VF --> EG --> ST
+    EV --> EG
+    ST --> RAW --> STG --> INT --> MART --> TST
+    TST --> BL --> PAR --> CAL --> PK --> CMP
+    MART -.-> PAR
+    CMP --> DEC{"publish decision"}
+```
+
+Every arrow is a gate: the first failing step stops the run, so a red dbt test means no
+library build, no archive and nothing to publish. Each step is one command,
+`python -m pipelines.run step <name>`, so Airflow, GitHub Actions and a laptop all run
+the same pipeline.
+
+### From rebuild to production
+
+```mermaid
+flowchart TB
+    Push["git push (any branch)"] --> PW["pipelines.yml: pytest E1-E17 on Postgres 16, fixture rebuild, Airflow DAG import"]
+    Sched["weekly schedule / manual dispatch"] --> RB["scenario-assets-rebuild.yml: live rebuild, every gate"]
+    Airflow["Airflow in Docker (local demo)"] --> Steps["same pipelines.run steps"]
+    RB --> D{"all gates green, data changed, PUBLISH=true?"}
+    D -- "no (default)" --> Art["Actions artifact only, live pin unchanged"]
+    D -- yes --> Rel["GitHub release scenario-assets-vN"]
+    Rel --> PR["PR: new URL + SHA256 in scenario/fetch_assets.py"]
+    PR --> Human["human review and merge"]
+    Human --> Render["Render build: python -m scenario.fetch_assets"]
+    Render --> API["/api/scenario/* serves the new library"]
+    Warm["keep-backend-warm.yml: pings /health"] -. "keeps the server awake, never rebuilds data" .-> API
+```
+
+### Data model
+
+| Layer | Tables | Notes |
+|---|---|---|
+| raw | `raw_prices`, `raw_factor_series`, `raw_events`, `raw_manifest`, `raw_load_log` | Copied as downloaded, each row keyed to its file's SHA256; missing prints stay NULL |
+| intermediate | `int_spy_calendar`, `int_factor_levels` | SPY's own trading days; Brent and the 10-year use the latest print at most 5 days old, otherwise NULL |
+| marts | `dim_events`, `dim_factors`, `fct_factor_returns`, `fct_event_factor_paths`, `dim_data_freshness` | About 1M rows; equal to `factor_history.npz` and `library.npz` |
+
+### What the gates catch
+
+| Area | Edge cases | Gate |
+|---|---|---|
+| Ingest | E1 wrong or missing SHA256 · E2 partial download · E3 empty or truncated file · E4 re-run · E5 timeouts | `loaders/verify.py`, download report, transactional load, retries then red |
+| Market data | E6 no weekend or holiday bars · E7 no back-filled history · E8 stale data | dbt rule tests, `is_stale` test, `dbt source freshness` |
+| Library | E9 duplicate event id · E10 curated-event checks · E11 incomplete pack · E12 byte-identical rebuild | dbt `unique`, `test_scenario_events.py`, `fetch_assets.pack`, deterministic build |
+| Release | E13 stop on failure · E14 `PUBLISH=false` · E15 pin vs archive · E16 app CI unaffected · E17 serving vs rebuild documented | runner + Airflow `all_success`, publish decision, `test_scenario_assets.py`, contract tests |
+
+Every ID has a test named `test_eNN_*` in `pipelines/tests/`, and a meta-test fails if
+one goes missing. Research (SEC filings) is the planned phase 2, in the same layout.
+
+### Run it
+
+```bash
+python3.11 -m venv .venv-pipeline && .venv-pipeline/bin/pip install -r pipelines/requirements.txt
+docker compose -f pipelines/docker-compose.yml up -d postgres
+.venv-pipeline/bin/python -m pytest pipelines/tests -q                 # edge-case tests
+.venv-pipeline/bin/python -m pipelines.run all --source fixture        # offline rebuild, ~10 s
+.venv-pipeline/bin/python -m pipelines.run all --source live           # real data
+docker compose -f pipelines/docker-compose.yml up --build -d           # Airflow on http://localhost:8080
+```
 
 ## Disclaimer
 
