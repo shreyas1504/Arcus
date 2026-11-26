@@ -19,6 +19,20 @@ import pandas as pd
 logger = logging.getLogger("pulse.fetcher")
 
 
+# ── One fetch subprocess at a time ───────────────────────────────────────────
+# Every Yahoo download runs in a child Python process that imports yfinance and
+# pandas: about 66 MB each while it runs. The Results page asks for prices and
+# the benchmark at once, and two children on top of a warm Research index pushed
+# the 512 MB Render instance out of memory. Running them one after another keeps
+# the peak to a single child; callers just wait their turn.
+_fetch_gate = threading.Semaphore(1)
+
+
+def _run_fetch_subprocess(*args, **kwargs) -> subprocess.CompletedProcess:
+    with _fetch_gate:
+        return subprocess.run(*args, **kwargs)
+
+
 # ── In-memory price cache ────────────────────────────────────────────────────
 
 _price_cache: dict[str, tuple[datetime, pd.DataFrame, dict]] = {}
@@ -139,7 +153,7 @@ def download_prices(tickers: list[str], start, end) -> tuple[pd.DataFrame, dict]
         logger.info(f"download_prices: cache miss, downloading. tickers={tickers}, start={start}, end={end}")
 
         try:
-            proc = subprocess.run(
+            proc = _run_fetch_subprocess(
                 [sys.executable, "-c", _FETCH_SCRIPT, json.dumps(tickers), str(start), str(end)],
                 capture_output=True,
                 text=True,
@@ -235,7 +249,7 @@ except Exception as e:
     print(json.dumps({"error": str(e)}))
 '''
         try:
-            proc = subprocess.run(
+            proc = _run_fetch_subprocess(
                 [sys.executable, "-c", script, ticker, str(start), str(end)],
                 capture_output=True, text=True, timeout=60,
             )
@@ -456,7 +470,7 @@ def download_ohlcv(tickers: list[str], start, end) -> tuple[dict[str, pd.DataFra
 
         logger.info(f"download_ohlcv: downloading {tickers} {start}..{end}")
         try:
-            proc = subprocess.run(
+            proc = _run_fetch_subprocess(
                 [sys.executable, "-c", _OHLCV_SCRIPT, json.dumps(tickers), str(start), str(end)],
                 capture_output=True, text=True, timeout=180,
             )
@@ -511,7 +525,7 @@ def get_earnings_dates(tickers: list[str], limit: int = 12) -> tuple[dict[str, l
 
         logger.info(f"get_earnings_dates: downloading {tickers} (limit={limit})")
         try:
-            proc = subprocess.run(
+            proc = _run_fetch_subprocess(
                 [sys.executable, "-c", _EARNINGS_SCRIPT, json.dumps(tickers), str(limit)],
                 capture_output=True, text=True, timeout=180,
             )
