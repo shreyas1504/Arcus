@@ -7,7 +7,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from backend.routers import research as research_router
-from research.qa import NOT_FOUND, QAResult, ResearchQA, RetrievedChunk, validate_answer
+from research.qa import (
+    NOT_FOUND,
+    QAResult,
+    ResearchQA,
+    RetrievedChunk,
+    drop_uncited_sentences,
+    validate_answer,
+)
 
 app = FastAPI()
 app.include_router(research_router.router)
@@ -266,11 +273,10 @@ def test_failed_first_answer_is_repaired_once():
         "Net revenues were $21.5 billion [1].",
         "Net revenues were $20.3 billion [7].",
         "Net revenues were $20.3 billion.",
-        "Net revenues were $20.3 billion [1]. Analysts expect growth.",
         "Not found in the filings",
         "",
     ],
-    ids=["invented-number", "unknown-citation", "no-citation", "uncited-second-sentence",
+    ids=["invented-number", "unknown-citation", "no-citation",
          "not-found-missing-period", "empty-reply"],
 )
 def test_answers_that_fail_twice_become_exact_not_found(bad_answer):
@@ -279,6 +285,45 @@ def test_answers_that_fail_twice_become_exact_not_found(bad_answer):
     assert result.answer == NOT_FOUND
     assert result.citations == []
     assert result.validation_errors
+
+
+def test_one_uncited_sentence_is_dropped_and_the_rest_kept():
+    mixed = "Net revenues were $20.3 billion [1]. Analysts expect growth."
+    assert drop_uncited_sentences(mixed) == "Net revenues were $20.3 billion [1]."
+    qa = ScriptedQA(EXCERPTS, [mixed])
+    result = qa.answer("Revenue?", ["MS"])
+    assert result.answer == "Net revenues were $20.3 billion [1]."
+    assert [c["citation"] for c in result.citations] == [1]
+    assert result.validation_errors == []
+    assert len(qa.prompts) == 1  # no repair needed
+
+
+def test_all_uncited_sentences_still_refuse():
+    qa = ScriptedQA(
+        EXCERPTS,
+        ["Analysts expect growth. The outlook is positive.", "Still no citation here."],
+    )
+    result = qa.answer("Revenue?", ["MS"])
+    assert result.answer == NOT_FOUND
+    assert result.citations == []
+    assert result.validation_errors
+
+
+def test_unsupported_number_is_not_salvaged_by_trimming():
+    # Uncited prose plus a bad number: trimming alone must not accept this.
+    bad = "Net revenues were $21.5 billion [1]. Analysts expect growth."
+    assert any("Numbers absent" in e for e in validate_answer(bad, EXCERPTS))
+    qa = ScriptedQA(EXCERPTS, [bad, bad])
+    result = qa.answer("Revenue?", ["MS"])
+    assert result.answer == NOT_FOUND
+    assert result.citations == []
+
+
+def test_exact_not_found_passes_through_unchanged():
+    assert drop_uncited_sentences(NOT_FOUND) == NOT_FOUND
+    qa = ScriptedQA(EXCERPTS, [f"  {NOT_FOUND}\n"])
+    result = qa.answer("Price target?", ["MS"])
+    assert result.answer == NOT_FOUND and len(qa.prompts) == 1
 
 
 def test_exact_not_found_from_model_is_accepted_without_retry():

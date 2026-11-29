@@ -100,23 +100,67 @@ def unsupported_numbers(answer: str, excerpts: list[RetrievedChunk]) -> list[str
     return unsupported
 
 
+def _split_line_units(line: str) -> list[str]:
+    """Split one line into factual units, merging abbreviation false splits."""
+    units: list[str] = []
+    for piece in re.split(r"(?<=[.!?])\s+", line):
+        piece = piece.strip()
+        if not piece:
+            continue
+        if units and ABBREVIATION_END_RE.search(units[-1]):
+            units[-1] = f"{units[-1]} {piece}"
+        else:
+            units.append(piece)
+    return units
+
+
 def _factual_units(answer: str) -> list[str]:
     units: list[str] = []
     for line in answer.splitlines():
         clean = re.sub(r"^\s*[-*]\s*", "", line).strip()
-        if not clean:
-            continue
-        line_units: list[str] = []
-        for piece in re.split(r"(?<=[.!?])\s+", clean):
-            piece = piece.strip()
-            if not piece:
-                continue
-            if line_units and ABBREVIATION_END_RE.search(line_units[-1]):
-                line_units[-1] = f"{line_units[-1]} {piece}"
-            else:
-                line_units.append(piece)
-        units.extend(line_units)
+        if clean:
+            units.extend(_split_line_units(clean))
     return units
+
+
+def drop_uncited_sentences(answer: str) -> str:
+    """Remove factual sentences/bullets that lack a [n] citation; keep order."""
+    if answer.strip() == NOT_FOUND:
+        return NOT_FOUND
+    kept_lines: list[str] = []
+    for line in answer.splitlines():
+        bullet = re.match(r"^(\s*[-*]\s*)(.*)$", line)
+        prefix, body = (bullet.group(1), bullet.group(2)) if bullet else ("", line)
+        body = body.strip()
+        if not body:
+            if line.strip() == "":
+                kept_lines.append("")
+            continue
+        cited = [unit for unit in _split_line_units(body) if CITATION_RE.search(unit)]
+        if cited:
+            kept_lines.append(f"{prefix}{' '.join(cited)}")
+    # Drop leading/trailing blank lines introduced by removals; keep internal blanks.
+    while kept_lines and kept_lines[0] == "":
+        kept_lines.pop(0)
+    while kept_lines and kept_lines[-1] == "":
+        kept_lines.pop()
+    return "\n".join(kept_lines).strip()
+
+
+def _only_uncited_errors(errors: list[str]) -> bool:
+    return bool(errors) and all(error.startswith("Uncited factual sentences") for error in errors)
+
+
+def _accept_trimmed(answer: str, excerpts: list[RetrievedChunk]) -> str | None:
+    """Return the trimmed answer if it is usable; otherwise None."""
+    if not _only_uncited_errors(validate_answer(answer, excerpts)):
+        return None
+    trimmed = drop_uncited_sentences(answer)
+    if not trimmed or not CITATION_RE.search(trimmed):
+        return None
+    if validate_answer(trimmed, excerpts):
+        return None
+    return trimmed
 
 
 def validate_answer(answer: str, excerpts: list[RetrievedChunk]) -> list[str]:
@@ -290,6 +334,9 @@ class ResearchQA:
         prompt = build_user_prompt(question, excerpts)
         answer = self._generate(prompt).strip()
         errors = validate_answer(answer, excerpts)
+        trimmed = _accept_trimmed(answer, excerpts)
+        if trimmed is not None:
+            answer, errors = trimmed, []
         if errors:
             repair = (
                 f"{prompt}\n\nYour previous answer failed validation:\n"
@@ -298,6 +345,9 @@ class ResearchQA:
             )
             answer = self._generate(repair).strip()
             errors = validate_answer(answer, excerpts)
+            trimmed = _accept_trimmed(answer, excerpts)
+            if trimmed is not None:
+                answer, errors = trimmed, []
         if errors:
             answer = NOT_FOUND
 
