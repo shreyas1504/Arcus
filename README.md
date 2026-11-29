@@ -7,6 +7,12 @@
 
 🌐 **Live Demo:** [arcus-insights.com](https://arcus-insights.com)
 
+### Research notes
+
+Published write-ups from Arcus measurements live in [`docs/research/`](docs/research/README.md):
+[Keeping an LLM honest](docs/research/llm-grounding-evaluation.md) (grounding eval, 25/25 answered, 2.18s median) and
+[Earnings moves are big but directionless](docs/research/earnings-event-study.md) (160 earnings reports).
+
 ---
 
 ## What It Does
