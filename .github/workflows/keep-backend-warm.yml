@@ -14,5 +14,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
-      - name: Ping backend
-        run: curl -fsS -o /dev/null -m 120 --retry 2 https://arcus-mmap.onrender.com/api/v2/portfolio/popular-tickers
+      - name: Ping backend (API + Scenario Lab + Research)
+        # Hitting only a light route leaves Scenario Lab's engine cold; the next
+        # /whatif then loads assets and often times out in the browser as
+        # "Could not reach the Arcus server." Warm those paths too.
+        run: |
+          set -euo pipefail
+          BASE=https://arcus-mmap.onrender.com
+          curl -fsS -o /dev/null -m 120 --retry 2 "$BASE/health"
+          curl -fsS -o /dev/null -m 120 --retry 2 "$BASE/api/scenario/status"
+          curl -fsS -o /dev/null -m 120 --retry 2 "$BASE/api/research/status"
+          curl -fsS -o /dev/null -m 120 --retry 2 "$BASE/api/v2/portfolio/popular-tickers"
